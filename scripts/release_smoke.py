@@ -43,6 +43,7 @@ WHEEL_API_SMOKE_SCRIPT = r"""
 import contextlib
 import json
 import sys
+from importlib.metadata import version
 from pathlib import Path
 
 from fastapi.testclient import TestClient
@@ -139,11 +140,53 @@ with contextlib.redirect_stdout(sys.stderr):
                 },
             )
         )
+        stream_parse_error = response_payload(
+            client.post(
+                "/mcp/stream",
+                content=b"{",
+                headers=stream_headers("tools/list"),
+            )
+        )
+        stream_discover = response_payload(
+            client.post(
+                "/mcp/stream",
+                json=stream_request(6, "server/discover"),
+                headers=stream_headers("server/discover"),
+            )
+        )
         stream_tools = response_payload(
             client.post(
                 "/mcp/stream",
                 json=stream_request(2, "tools/list"),
                 headers=stream_headers("tools/list"),
+            )
+        )
+        stream_context = response_payload(
+            client.post(
+                "/mcp/stream",
+                json=stream_request(
+                    7,
+                    "tools/call",
+                    {
+                        "name": "llmwiki_context",
+                        "arguments": {"query": "required copy release readiness", "limit": 4},
+                    },
+                ),
+                headers=stream_headers("tools/call", "llmwiki_context"),
+            )
+        )
+        stream_draft = response_payload(
+            client.post(
+                "/mcp/stream",
+                json=stream_request(
+                    8,
+                    "tools/call",
+                    {
+                        "name": "llmwiki_read",
+                        "arguments": {"page_id": "draft-note", "include_drafts": True},
+                    },
+                ),
+                headers=stream_headers("tools/call", "llmwiki_read"),
             )
         )
         stream_source_bundle = response_payload(
@@ -175,6 +218,25 @@ with contextlib.redirect_stdout(sys.stderr):
             )
         )
 
+        stream_legacy_initialize = response_payload(
+            client.post(
+                "/mcp/stream",
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 9,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2025-11-25",
+                        "capabilities": {},
+                        "clientInfo": {"name": "legacy-wheel-smoke", "version": "1.0.0"},
+                        "_meta": {},
+                    },
+                },
+                headers={**HEADERS, "Mcp-Method": "initialize"},
+            )
+        )
+        stream_followup_health = response_payload(client.get("/health"))
+
     with TestClient(api.create_app(fixture, allow_drafts=True)) as projection_client:
         projection_graph = response_payload(
             projection_client.get("/graph?limit=2000&include_drafts=true")
@@ -183,6 +245,7 @@ with contextlib.redirect_stdout(sys.stderr):
 payload = {
     "api_file": str(Path(api.__file__).resolve()),
     "package_version": llmwiki_serve.__version__,
+    "mcp_version": version("mcp"),
     "projection_graph": projection_graph,
     "health": health,
     "source_refs": source_refs,
@@ -190,7 +253,13 @@ payload = {
     "graph_neighbors": graph_neighbors,
     "mcp_graph_neighbors": mcp_graph_neighbors,
     "mcp_source_bundle": mcp_source_bundle,
+    "stream_parse_error": stream_parse_error,
+    "stream_discover": stream_discover,
     "stream_tools": stream_tools,
+    "stream_context": stream_context,
+    "stream_draft": stream_draft,
+    "stream_legacy_initialize": stream_legacy_initialize,
+    "stream_followup_health": stream_followup_health,
     "stream_graph_neighbors": stream_graph_neighbors,
     "stream_source_bundle": stream_source_bundle,
 }
@@ -418,7 +487,13 @@ def main() -> int:
     require(sdist.is_file(), f"sdist not found: {sdist}")
     assert_sdist_contents(sdist)
     assert_wheel_contents(wheel)
-    wheel_cli_smoke(uv, wheel, fixture, allow_network_install=args.allow_network_install)
+    wheel_mcp_matrix(
+        uv,
+        wheel,
+        fixture,
+        lock_path=PROJECT_ROOT / "uv.lock",
+        allow_network_install=args.allow_network_install,
+    )
 
     print("release smoke passed: source boundary, sdist contents, and wheel CLI/API")
     return 0
@@ -724,22 +799,62 @@ def source_boundary_smoke(fixture: Path) -> None:
     print("source boundary smoke passed")
 
 
-def wheel_cli_smoke(
-    uv: str, wheel: Path, fixture: Path, *, allow_network_install: bool = False
+def locked_mcp_version(lock_path: Path) -> str:
+    """Use the actual lockfile, not the source environment's installed SDK."""
+    lock = tomllib.loads(lock_path.read_text(encoding="utf-8"))
+    versions = {p["version"] for p in lock.get("package", []) if p["name"] == "mcp"}
+    if len(versions) != 1:
+        raise SmokeFailure("Expected exactly one MCP version in uv.lock")
+    return str(versions.pop())
+
+
+def wheel_mcp_matrix(
+    uv: str,
+    wheel: Path,
+    fixture: Path,
+    *,
+    lock_path: Path,
+    allow_network_install: bool = False,
 ) -> None:
-    print(f"Using wheel: {display_path(wheel)}")
+    locked_version = locked_mcp_version(lock_path)
+    print(f"Wheel SHA-256: {hashlib.sha256(wheel.read_bytes()).hexdigest()}")
+    wheel_cli_smoke(
+        uv,
+        wheel,
+        fixture,
+        allow_network_install=allow_network_install,
+        mcp_version=locked_version,
+    )
+    wheel_cli_smoke(uv, wheel, fixture, allow_network_install=allow_network_install)
+
+
+def wheel_cli_smoke(
+    uv: str,
+    wheel: Path,
+    fixture: Path,
+    *,
+    allow_network_install: bool = False,
+    mcp_version: str | None = None,
+) -> None:
+    lane = f"locked MCP {mcp_version}" if mcp_version else "consumer-resolved MCP"
+    print(f"Using wheel: {display_path(wheel)} ({lane})")
     with tempfile.TemporaryDirectory(prefix="llmwiki-serve-wheel-smoke-") as temp_dir:
         venv_dir = Path(temp_dir) / "venv"
         run([sys.executable, "-m", "venv", str(venv_dir)], cwd=PROJECT_ROOT)
 
         python = venv_python(venv_dir)
-        install_command = [uv, "pip", "install", "--python", str(python), str(wheel)]
+        requirements = [str(wheel)]
+        if mcp_version is not None:
+            requirements.append(f"mcp=={mcp_version}")
+        install_command = [uv, "pip", "install"]
         if allow_network_install:
-            run(install_command, cwd=PROJECT_ROOT)
+            if mcp_version is None:
+                install_command.extend(["--refresh-package", "mcp"])
+            run([*install_command, "--python", str(python), *requirements], cwd=PROJECT_ROOT)
         else:
             try:
                 run(
-                    [uv, "pip", "install", "--offline", "--python", str(python), str(wheel)],
+                    [uv, "pip", "install", "--offline", "--python", str(python), *requirements],
                     cwd=PROJECT_ROOT,
                     env={**os.environ, "UV_OFFLINE": "1"},
                 )
@@ -797,7 +912,7 @@ def wheel_cli_smoke(
             cwd=PROJECT_ROOT,
             expected_text="No supported wiki files were found",
         )
-        wheel_api_smoke(python, fixture, Path(temp_dir), manifest)
+        wheel_api_smoke(python, fixture, Path(temp_dir), manifest, mcp_version=mcp_version)
 
     print("wheel CLI and API smoke passed")
 
@@ -807,11 +922,19 @@ def wheel_api_smoke(
     fixture: Path,
     temp_dir: Path,
     expected_manifest: dict[str, Any],
+    *,
+    mcp_version: str | None = None,
 ) -> None:
     payload = run_json(
         [str(python), "-I", "-c", WHEEL_API_SMOKE_SCRIPT, str(fixture)],
         cwd=temp_dir,
+        timeout=120,
     )
+    resolved_version = payload.get("mcp_version")
+    require(isinstance(resolved_version, str) and bool(resolved_version), "missing MCP version")
+    if mcp_version is not None:
+        require(resolved_version == mcp_version, "wheel MCP version differed from uv.lock")
+    print(f"Installed MCP SDK: {resolved_version}")
     api_file = Path(str(payload["api_file"])).resolve()
     require(api_file.is_file(), "wheel API smoke could not locate installed API module")
     require(
@@ -932,6 +1055,21 @@ def wheel_api_smoke(
         "wheel MCP-style source bundle envelope",
     )
 
+    parse_error = payload["stream_parse_error"]
+    require(parse_error["status_code"] == 400, "malformed MCP request did not return HTTP 400")
+    require(
+        parse_error["json"]["jsonrpc"] == "2.0"
+        and parse_error["json"]["error"]["code"] == -32700
+        and parse_error["json"]["id"] is None,
+        "malformed MCP request did not return JSON-RPC Parse error",
+    )
+    discover = response_json(payload, "stream_discover", "wheel MCP server/discover")["result"]
+    require(discover["resultType"] == "complete", "wheel MCP discovery was incomplete")
+    require(
+        MCP_PROTOCOL_VERSION in discover["supportedVersions"],
+        "wheel MCP discovery did not advertise the modern protocol",
+    )
+
     stream_tools = response_json(
         payload,
         "stream_tools",
@@ -956,6 +1094,59 @@ def wheel_api_smoke(
         fixture,
         "wheel MCP Streamable HTTP tools/list envelope",
     )
+
+    require(
+        stream_tools["result"]["resultType"] == "complete",
+        "wheel MCP tools/list did not complete",
+    )
+    require(
+        all(
+            tool["annotations"]["readOnlyHint"] is True for tool in stream_tools["result"]["tools"]
+        ),
+        "wheel MCP tools/list did not advertise read-only tools",
+    )
+    context = response_json(payload, "stream_context", "wheel MCP context")["result"]
+    require(context["isError"] is False, "wheel MCP context returned an error")
+    pack = context["structuredContent"]
+    require(pack["answerable"] is True, "wheel MCP context was not answerable")
+    require(
+        any(
+            item["page_id"] == "hot" and "SRC-HOT" in item["source_refs"]
+            for item in pack["evidence"]
+        ),
+        "wheel MCP context omitted the expected citation",
+    )
+    require(
+        all("draft" not in item["path"] for item in pack["evidence"]),
+        "wheel MCP context exposed a draft",
+    )
+    draft = response_json(payload, "stream_draft", "wheel MCP draft read")["result"]
+    require(
+        draft["structuredContent"] == {"found": False, "reason": "not approved for serving"},
+        "wheel MCP draft read did not withhold the draft",
+    )
+    legacy = response_json(payload, "stream_legacy_initialize", "wheel legacy MCP initialize")[
+        "result"
+    ]
+    require(legacy["protocolVersion"] == "2025-11-25", "wheel legacy MCP did not negotiate")
+    followup_health = response_json(payload, "stream_followup_health", "wheel follow-up health")
+    assert_health_payload(
+        followup_health,
+        fixture,
+        "wheel follow-up health",
+        expected_manifest,
+        enable_a2a_compat=False,
+    )
+    for key in (
+        "stream_parse_error",
+        "stream_discover",
+        "stream_context",
+        "stream_draft",
+        "stream_legacy_initialize",
+        "stream_followup_health",
+    ):
+        assert_no_private_root_leak(payload[key], fixture, f"wheel {key} envelope")
+    print(f"MCP protocol checks: modern {MCP_PROTOCOL_VERSION}; legacy {legacy['protocolVersion']}")
 
     stream_graph_neighbors = response_json(
         payload,
@@ -1800,6 +1991,7 @@ def run(
     *,
     cwd: Path,
     env: dict[str, str] | None = None,
+    timeout: int | None = None,
 ) -> subprocess.CompletedProcess[str]:
     result = subprocess.run(
         command,
@@ -1808,6 +2000,7 @@ def run(
         text=True,
         capture_output=True,
         check=False,
+        timeout=timeout,
     )
     if result.returncode != 0:
         print(result.stdout, end="", file=sys.stdout)
@@ -1816,8 +2009,11 @@ def run(
     return result
 
 
-def run_json(command: list[str], *, cwd: Path) -> dict[str, Any]:
-    result = run(command, cwd=cwd)
+def run_json(command: list[str], *, cwd: Path, timeout: int | None = None) -> dict[str, Any]:
+    try:
+        result = run(command, cwd=cwd, timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        raise SmokeFailure(f"JSON smoke subprocess timed out after {timeout} seconds") from exc
     try:
         data = json.loads(result.stdout)
     except json.JSONDecodeError as exc:

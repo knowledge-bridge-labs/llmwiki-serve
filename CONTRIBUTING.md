@@ -21,8 +21,10 @@ uv build
 uv run python scripts/release_smoke.py --wheel dist/*.whl --sdist dist/*.tar.gz
 ```
 
-The release smoke installs the built wheel into a clean temporary environment
-offline by default. If a local machine has not cached all runtime dependency
+The release smoke installs the same built wheel into two clean temporary
+environments: MCP pinned to the lockfile, and MCP resolved from the wheel's
+dependency range. Both are offline by default (the consumer lane then only
+covers cached versions). If a local machine has not cached all runtime dependency
 wheels, either warm the cache with `uv sync --extra dev --locked` or rerun the
 same smoke with `--allow-network-install` and call that out in the PR.
 GitHub CI uses `--allow-network-install` because hosted runners start with an
