@@ -49,11 +49,17 @@ versioned release or public release candidate.
    metadata and source contents, wheel package contents, and console script
    metadata. With `--wheel` and
    `--sdist`, it uses the exact artifacts from `uv build`, installs the wheel
-   into a clean temporary venv with
-   `uv pip install --offline`, and repeats fixture `manifest` and `query` CLI
-   checks from the installed wheel. If a local machine has not cached all
-   runtime dependency wheels, rerun with `--allow-network-install` and note that
-   the wheel smoke used network-backed dependency installation. The sdist is
+   into two separate clean temporary venvs: one pins the MCP SDK version from
+   `uv.lock`, the other resolves the wheel's declared dependencies as a consumer
+   would. The first lane pins MCP only, not the entire lockfile. Both run the
+   installed CLI and API, modern discovery/tools/cited context/draft withholding,
+   legacy initialize with generic metadata, malformed JSON rejection and
+   follow-up health. The wheel API subprocess has a bounded timeout. The smoke
+   prints the shared wheel SHA-256, resolved SDK versions and checked protocols.
+   By default both installs use the uv cache offline; the consumer lane is then
+   limited to cached versions. With `--allow-network-install`, the consumer lane
+   refreshes MCP package metadata and resolves from the configured indexes.
+   Use that option for online release validation and record it in the PR. The sdist is
    intended to contain project source, tests, release documentation, notices,
    and public-safe benchmark fixtures/schemas/runners needed by release tests
    without CI configuration, credentials, caches, generated report outputs,

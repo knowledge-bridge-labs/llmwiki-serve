@@ -7,6 +7,11 @@ This project follows a lightweight public-preview changelog format. Dates use
 
 ## Unreleased
 
+- Expanded release validation to install the same wheel with the locked MCP SDK
+  and a separately consumer-resolved SDK, report the artifact digest and SDK
+  versions, and check modern discovery, cited context, draft withholding, legacy
+  initialize, malformed JSON rejection and follow-up health.
+
 - Fixed `/mcp/stream` hanging the whole server (100% CPU, `/health` dead) after
   a modern streamable HTTP request such as `subscriptions/listen`. The request
   validation middleware replayed the buffered body and then returned empty

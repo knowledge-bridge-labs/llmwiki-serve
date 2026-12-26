@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import subprocess
 import tomllib
 from pathlib import Path
 
@@ -101,3 +102,59 @@ def test_release_smoke_rejects_generated_runtime_and_private_sdist_paths(
     expected_reason: str,
 ) -> None:
     assert release_smoke.forbidden_sdist_path_reason(path) == expected_reason
+
+
+def test_wheel_mcp_matrix_uses_same_artifact_and_lock_version(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lock = tmp_path / "uv.lock"
+    lock.write_text(
+        '[[package]]\nname = "mcp"\nversion = "2.2.0"\n'
+        '[[package]]\nname = "mcp-types"\nversion = "2.2.0"\n',
+        encoding="utf-8",
+    )
+    wheel = tmp_path / "candidate.whl"
+    wheel.write_bytes(b"one artifact")
+    calls = []
+
+    def smoke(uv, candidate, fixture, *, allow_network_install=False, mcp_version=None):
+        calls.append((uv, candidate, fixture, allow_network_install, mcp_version))
+
+    monkeypatch.setattr(release_smoke, "wheel_cli_smoke", smoke)
+    release_smoke.wheel_mcp_matrix(
+        "uv", wheel, tmp_path, lock_path=lock, allow_network_install=True
+    )
+    assert calls == [
+        ("uv", wheel, tmp_path, True, "2.2.0"),
+        ("uv", wheel, tmp_path, True, None),
+    ]
+
+
+@pytest.mark.parametrize(
+    "lock_content",
+    [
+        '[[package]]\nname = "mcp-types"\nversion = "2.2.0"\n',
+        '[[package]]\nname = "mcp"\nversion = "2.2.0"\n'
+        '[[package]]\nname = "mcp"\nversion = "2.4.1"\n',
+    ],
+)
+def test_locked_mcp_version_rejects_missing_or_ambiguous_version(
+    tmp_path: Path, lock_content: str
+) -> None:
+    lock = tmp_path / "uv.lock"
+    lock.write_text(lock_content, encoding="utf-8")
+
+    with pytest.raises(release_smoke.SmokeFailure, match="exactly one MCP version"):
+        release_smoke.locked_mcp_version(lock)
+
+
+def test_wheel_api_smoke_timeout_is_a_smoke_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def timed_out(command, *, cwd, timeout):
+        assert timeout == 120
+        raise subprocess.TimeoutExpired(command, timeout)
+
+    monkeypatch.setattr(release_smoke, "run", timed_out)
+    with pytest.raises(release_smoke.SmokeFailure, match="timed out after 120 seconds"):
+        release_smoke.wheel_api_smoke(tmp_path / "python", tmp_path, tmp_path, {})
