@@ -357,6 +357,50 @@ matrix when you need a reproducible public-preview package install:
 uv tool install llmwiki-serve==0.2.17
 ```
 
+### Verify a modern MCP connection from PowerShell
+
+With the local server running, use the Streamable HTTP endpoint (`/mcp/stream`),
+not the MCP-style JSON-RPC compatibility endpoint (`/mcp`). In PowerShell 7,
+use hashtables and `ConvertTo-Json` rather than shell-specific JSON quoting:
+
+```powershell
+$endpoint = 'http://127.0.0.1:8765/mcp/stream'
+$headers = @{
+    Accept = 'application/json, text/event-stream'
+    'MCP-Protocol-Version' = '2026-07-28'
+}
+
+$discover = Invoke-RestMethod -Uri $endpoint -Method Post -Headers $headers `
+    -ContentType 'application/json' -Body (@{
+        jsonrpc = '2.0'; id = 1; method = 'server/discover'
+    } | ConvertTo-Json -Depth 8 -Compress) -TimeoutSec 10
+$discover.result.supportedVersions
+
+$tools = Invoke-RestMethod -Uri $endpoint -Method Post -Headers $headers `
+    -ContentType 'application/json' -Body (@{
+        jsonrpc = '2.0'; id = 2; method = 'tools/list'
+    } | ConvertTo-Json -Depth 8 -Compress) -TimeoutSec 10
+$tools.result.tools | Select-Object name, annotations | Format-Table -AutoSize
+
+$context = Invoke-RestMethod -Uri $endpoint -Method Post -Headers $headers `
+    -ContentType 'application/json' -Body (@{
+        jsonrpc = '2.0'; id = 3; method = 'tools/call'
+        params = @{
+            name = 'llmwiki_context'
+            arguments = @{query = 'required copy release readiness'; limit = 4}
+        }
+    } | ConvertTo-Json -Depth 8 -Compress) -TimeoutSec 10
+$context.result.structuredContent.evidence | Select-Object page_id, source_refs | Format-Table -AutoSize
+```
+
+Discovery should advertise `2026-07-28`, and `tools/list` should return
+`resultType: complete` with `readOnlyHint: true` for the listed tools. Against
+the bundled `examples/sample-wiki` fixture, the context call should return
+`answerable: true` and include `SRC-HOT` in its evidence. For a different wiki,
+replace the query with a question about that source; the citations will differ.
+These requests exercise the modern sessionless protocol. Clients that use a
+legacy `initialize` handshake follow a separate compatibility path.
+
 ## Contributor Development Path
 
 Use a source checkout when editing this repository, running release smoke tests,
